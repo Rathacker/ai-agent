@@ -1,0 +1,11 @@
+# LLM providers
+openai>=1.12,<2.0
+
+# Agent / orchestration
+langchain>=0.1,<0.3
+
+# Vector stores / memory (install only if used)
+chromadb>=0.4,<0.6
+
+# Embeddings / NLP (heavy – optional on purpose)
+sentence-transformers>=2.6,<3.0
