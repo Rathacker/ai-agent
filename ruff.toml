@@ -1,0 +1,21 @@
+# ruff.toml — ruff configuration
+# Strict for core/ports/models; standard for adapters/plugins.
+
+[lint]
+select = [
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes
+    "I",    # isort
+    "UP",   # pyupgrade
+    "B",    # flake8-bugbear
+    "SIM",  # flake8-simplify
+    "RUF",  # ruff-specific rules
+]
+
+[lint.per-file-ignores]
+"src/agent/adapters/**" = ["B", "SIM"]
+"src/agent/plugins/**"  = ["B", "SIM"]
+
+[format]
+line-length = 100
