@@ -14,18 +14,24 @@ import logging
 import time
 from typing import Any
 
+from agent.core.tool_selector import ToolSelector
 from agent.config.settings import AgentSettings
 from agent.core.executor import Executor
 from agent.core.intent import IntentClassifier
 from agent.core.planner import Planner, PlanningContext
+from agent.core.policy import ExecutionContext
 from agent.core.policy import PolicyEngine
 from agent.core.reflection import Reflector
 from agent.models.audit import AuditEvent, AuditSeverity
-from agent.models.plan import ExecutionTrace
+from agent.models.plan import (
+    ActionType, ExecutionConfig, ExecutionOutcome, ExecutionTrace,
+    Plan, PlannedAction, PlanningMode, RiskLevel, StepSource,
+)
 from agent.models.policy import PolicyVerdict
 from agent.models.reflection import ReflectionTrigger
-from agent.models.state import AgentState, SelfModel
+from agent.models.state import AgentState, SelfModel, ConversationTurn
 from agent.ports.input_port import RawInput
+from agent.models.memory_entry import MemoryEntry, MemorySource
 from agent.ports.memory_port import MemoryPort
 from agent.ports.output_port import AgentResponse, OutputPort
 
@@ -53,6 +59,8 @@ class Orchestrator:
         policy: PolicyEngine,
         memory: MemoryPort | None,
         output: OutputPort,
+        tool_selector: ToolSelector | None = None,
+        tool_capability_map: dict[str, str] | None = None,
     ) -> None:
         self._state = state
         self._self_model = self_model
@@ -65,6 +73,9 @@ class Orchestrator:
         self._memory = memory
         self._output = output
         self._audit_log: list[AuditEvent] = []
+        self._tool_selector = tool_selector
+        # Maps tool action names to capability IDs for registry dispatch.
+        self._tool_cap_map = tool_capability_map or {}
 
     @property
     def state(self) -> AgentState:
@@ -134,42 +145,80 @@ class Orchestrator:
             self._output.deliver(response)
             return response
 
-        # Step 5: Planning.
-        t0 = time.perf_counter_ns()
+        # Build planning context (needed for both tool dispatch and planner).
+        exec_ctx = ExecutionContext(
+            mean_confidence=self._self_model.mean_confidence,
+            error_rate=self._self_model.error_rate,
+            retry_count=0,
+            max_retries=self._settings.max_retries_per_cycle,
+        )
         ctx = PlanningContext(
             intent=intent_result,
             working_memory=working_memory,
             capabilities=[c.name for c in self._self_model.capabilities],
             policy_decision=policy_decision,
+            exec_ctx=exec_ctx,
+            session_id=self._state.session_id,
+            cycle_id=cycle_id,
         )
-        plan = self._planner.create_plan(ctx)
+
+        # Step 5: Tool selection override.
+        #   If ToolSelector finds a matching file tool, create a direct
+        #   tool dispatch plan instead of going through the generic planner.
+        tool_plan = None
+        if self._tool_selector is not None:
+            tool_name = self._tool_selector.select(
+                intent_result.intent, raw_input.text,
+            )
+            if tool_name:
+                tool_plan = self._create_tool_plan(
+                    tool_name, raw_input.text, working_memory,
+                )
+                self._emit_audit(
+                    "tool_selection", "select",
+                    {"tool": tool_name},
+                    {"matched": True},
+                )
+
+        # Step 6: Planning (skipped if tool was selected).
+        t0 = time.perf_counter_ns()
+        if tool_plan is not None:
+            plan = tool_plan
+        else:
+            plan = self._planner.create_plan(ctx)
         self._state.active_plan = plan
         self._emit_audit(
             "planning",
             "create_plan",
-            {"intent": intent_result.intent},
-            {"plan_id": plan.plan_id, "steps": len(plan.steps)},
+            {"intent": intent_result.intent, "mode": plan.mode.value},
+            {"plan_id": plan.plan_id, "steps": len(plan.steps), "confidence": plan.confidence},
             duration_ms=self._elapsed_ms(t0),
         )
 
         # Step 6: Execution.
         t0 = time.perf_counter_ns()
-        trace = self._executor.execute(plan)
+        exec_config = ExecutionConfig(
+            plan_timeout_ms=int(self._settings.planning_timeout_s * 1000),
+            max_retries_per_cycle=self._settings.max_retries_per_cycle,
+            is_fallback=plan.mode.value == "fallback",
+            session_id=self._state.session_id,
+            cycle_id=cycle_id,
+            downgrade_active=policy_decision.verdict == PolicyVerdict.DOWNGRADE_MODE,
+        )
+        trace = self._executor.execute(plan, policy_decision=policy_decision, config=exec_config)
         self._emit_audit(
             "execution",
             "execute_plan",
             {"plan_id": plan.plan_id},
-            {"has_errors": trace.has_errors, "actions": len(trace.results)},
+            {
+                "outcome": trace.outcome.value,
+                "completed": trace.actions_completed,
+                "failed": trace.actions_failed,
+                "skipped": trace.actions_skipped,
+                "retries": trace.retries_total,
+            },
             duration_ms=self._elapsed_ms(t0),
         )
-
-        # Retry on error (within budget).
-        retries = 0
-        while trace.has_errors and retries < self._settings.max_retries_per_cycle:
-            retries += 1
-            logger.info("Retry %d/%d for plan %s.", retries, self._settings.max_retries_per_cycle, plan.plan_id)
-            self._emit_audit("execution", "retry", {"retry": retries}, severity=AuditSeverity.WARN)
-            trace = self._executor.execute(plan)
 
         # Step 7: Reflection.
         t0 = time.perf_counter_ns()
@@ -204,19 +253,154 @@ class Orchestrator:
         self._output.deliver(response)
         self._emit_audit("output_delivery", "deliver", outputs={"content_len": len(content)})
 
+        # Record conversation turns for sliding window.
+        self._state.append_turn("user", raw_input.text)
+        self._state.append_turn("agent", content)
+
         return response
 
     # ── Private ─────────────────────────────────────────────────
 
+    @staticmethod
+    def _extract_filepath(text: str) -> str:
+        """Extract a filename from user text via simple pattern matching."""
+        import re
+        # Match patterns like "notes.txt", "docs/readme.md", "file.py"
+        match = re.search(r'[\w./\\-]+\.\w+', text)
+        return match.group(0) if match else ""
+
+    def _create_tool_plan(
+        self,
+        tool_name: str,
+        user_text: str,
+        working_memory: list[MemoryEntry],
+    ) -> Plan:
+        """Build a direct-dispatch Plan for a matched file tool.
+
+        Returns a Plan whose steps carry ``capability_id`` so the
+        executor dispatches through the CapabilityRegistry.
+        """
+        import hashlib
+        seed = hashlib.sha256(
+            f"{self._state.session_id}-{self._state.cycle_count}-tool".encode()
+        ).hexdigest()[:16]
+        plan_id = f"tool-{seed}"
+
+        filepath = self._extract_filepath(user_text)
+        cap_id = self._tool_cap_map.get(tool_name, "")
+        steps: list[PlannedAction] = []
+
+        if tool_name == "file.read" and filepath:
+            steps.append(PlannedAction(
+                action_id=f"{plan_id}-read-0",
+                action_type=ActionType.TOOL,
+                name="file.read",
+                parameters={
+                    "capability_id": cap_id,
+                    "path": filepath,
+                    "_plan_id": plan_id,
+                },
+                description=f"Read file '{filepath}'.",
+                risk_level=RiskLevel.LOW,
+                source=StepSource.DETERMINISTIC,
+            ))
+
+        elif tool_name == "file.write" and filepath:
+            # Step 1: LLM generates the content.
+            memory_context = "\n".join(
+                f"- [{m.source.value}] {m.content}" for m in working_memory
+            )
+            prompt = (
+                f"The user asked: {user_text}\n\n"
+                f"Generate ONLY the file content to write. "
+                f"No explanations, no markdown fences — just the raw content.\n"
+                f"Context:\n{memory_context}"
+            )
+            generated = ""
+            try:
+                generated = self._planner._llm.generate(prompt, temperature=0.0)
+            except Exception:
+                logger.warning("LLM content generation failed for file.write.")
+                generated = f"(content generation failed for: {user_text})"
+
+            steps.append(PlannedAction(
+                action_id=f"{plan_id}-write-0",
+                action_type=ActionType.TOOL,
+                name="file.write",
+                parameters={
+                    "capability_id": self._tool_cap_map.get("file.write", ""),
+                    "path": filepath,
+                    "content": generated.strip(),
+                    "_plan_id": plan_id,
+                },
+                description=f"Write generated content to '{filepath}'.",
+                risk_level=RiskLevel.MEDIUM,
+                source=StepSource.DETERMINISTIC,
+            ))
+
+        elif tool_name == "file.summarize" and filepath:
+            steps.append(PlannedAction(
+                action_id=f"{plan_id}-summarize-0",
+                action_type=ActionType.TOOL,
+                name="file.summarize",
+                parameters={
+                    "capability_id": self._tool_cap_map.get("file.summarize", ""),
+                    "path": filepath,
+                    "_plan_id": plan_id,
+                },
+                description=f"Summarize file '{filepath}'.",
+                risk_level=RiskLevel.LOW,
+                source=StepSource.DETERMINISTIC,
+            ))
+
+        # Fallback: no filepath found or unknown tool.
+        if not steps:
+            steps.append(PlannedAction(
+                action_id=f"{plan_id}-fallback-0",
+                action_type=ActionType.OUTPUT,
+                name="clarify",
+                parameters={
+                    "message": f"I matched tool '{tool_name}' but couldn't extract a file path from your request.",
+                },
+                description="Ask for clarification on missing file path.",
+                risk_level=RiskLevel.LOW,
+                source=StepSource.DETERMINISTIC,
+            ))
+
+        return Plan(
+            plan_id=plan_id,
+            mode=PlanningMode.SINGLE_STEP,
+            steps=steps,
+            rationale=f"Direct tool dispatch: {tool_name}",
+            confidence=0.9,
+        )
+
     def _assemble_context(self, intent: str) -> list:
-        """Query long-term memory for relevant context."""
-        if self._memory is None or not self._memory.is_available():
-            return []
-        try:
-            return self._memory.query(tags=[intent], limit=10)
-        except Exception:
-            logger.warning("Memory query failed; proceeding without context.", exc_info=True)
-            return []
+        """Query long-term memory + inject conversation window."""
+        entries: list[MemoryEntry] = []
+
+        # Long-term memory.
+        if self._memory is not None and self._memory.is_available():
+            try:
+                entries.extend(self._memory.query(tags=[intent], limit=10))
+            except Exception:
+                logger.warning("Memory query failed; proceeding without context.", exc_info=True)
+
+        # Conversation window — inject last N turns as synthetic MemoryEntries.
+        window_size = self._settings.context_window_size
+        recent_turns = self._state.conversation_history[-window_size:]
+        for i, turn in enumerate(recent_turns):
+            entries.append(
+                MemoryEntry(
+                    id=f"conv-{self._state.session_id}-{i}",
+                    content=f"[{turn.role}] {turn.content}",
+                    source=MemorySource.INFERRED,
+                    relevance_tags=["conversation", intent],
+                    trust_level=0.3,
+                )
+            )
+
+        return entries
 
     @staticmethod
     def _extract_output(trace: ExecutionTrace) -> str:

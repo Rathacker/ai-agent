@@ -6,6 +6,7 @@ All mutable state lives here.  No global singletons, no in-closure mutations.
 from __future__ import annotations
 
 from collections import deque
+from datetime import datetime, timezone
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -14,6 +15,19 @@ from agent.models.intent import IntentResult
 from agent.models.memory_entry import MemoryEntry
 from agent.models.plan import Plan
 from agent.models.reflection import ReflectionRecord
+
+# Hard cap on conversation history length.
+_MAX_CONVERSATION_TURNS = 50
+
+
+class ConversationTurn(BaseModel):
+    """A single exchange in conversation history."""
+
+    role: str = Field(..., description="'user' or 'agent'.")
+    content: str
+    timestamp: str = Field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat(),
+    )
 
 
 class Capability(BaseModel):
@@ -80,6 +94,18 @@ class AgentState(BaseModel):
     pending_actions: list[PlannedActionRef] = Field(default_factory=list)
     cycle_count: int = Field(default=0, ge=0)
     last_reflection: ReflectionRecord | None = None
+    conversation_history: list[ConversationTurn] = Field(
+        default_factory=list,
+        description="Sliding window of recent conversation turns (persists across cycles).",
+    )
+
+    def append_turn(self, role: str, content: str) -> None:
+        """Append a conversation turn, enforcing the hard cap."""
+        self.conversation_history.append(
+            ConversationTurn(role=role, content=content)
+        )
+        if len(self.conversation_history) > _MAX_CONVERSATION_TURNS:
+            self.conversation_history = self.conversation_history[-_MAX_CONVERSATION_TURNS:]
 
     def next_cycle(self) -> None:
         """Advance to the next pipeline cycle — clears ephemeral state."""
@@ -89,3 +115,5 @@ class AgentState(BaseModel):
         self.working_memory.clear()
         self.pending_actions.clear()
         # last_reflection is preserved for cross-cycle reference
+        # conversation_history persists across cycles
+

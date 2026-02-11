@@ -80,6 +80,92 @@ class AgentSettings(BaseSettings):
         description="Maximum retry attempts on execution errors within one cycle.",
     )
 
+    # ── Planning ────────────────────────────────────────────────
+    planning_timeout_s: float = Field(
+        default=10.0,
+        ge=1.0,
+        description="Wall-clock budget for plan generation.",
+    )
+    max_plan_steps: int = Field(
+        default=10,
+        ge=1,
+        description="Maximum actions in a single plan.",
+    )
+    max_llm_retries_planning: int = Field(
+        default=1,
+        ge=0,
+        description="LLM call retries within a single planning invocation.",
+    )
+
+    # ── Policy ──────────────────────────────────────────────────
+    policy_max_denials_per_cycle: int = Field(
+        default=3,
+        ge=1,
+        description="DENY count in one cycle before forcing FALLBACK.",
+    )
+    policy_max_session_denials: int = Field(
+        default=5,
+        ge=1,
+        description="Consecutive cross-cycle denials before session-level deny.",
+    )
+    confirmation_default_ttl_s: int = Field(
+        default=300,
+        ge=1,
+        description="Default time-to-live for confirmation tokens.",
+    )
+
+    # ── Executor ────────────────────────────────────────────────
+    executor_plan_timeout_ms: int = Field(
+        default=30_000,
+        ge=0,
+        description="Wall-clock budget for entire plan execution (ms). 0 = unlimited.",
+    )
+    executor_default_action_timeout_ms: int = Field(
+        default=10_000,
+        ge=0,
+        description="Default per-action timeout (ms). 0 = unlimited.",
+    )
+    executor_max_failed_steps_before_downgrade: int = Field(
+        default=3,
+        ge=1,
+        description="Consecutive failed steps before triggering downgrade.",
+    )
+
+    # ── Capabilities ────────────────────────────────────────────
+    capability_drain_timeout_ms: int = Field(
+        default=5_000,
+        ge=0,
+        description="Time to wait for in-flight invocations during capability deactivation.",
+    )
+
+    # ── File tool sandbox ───────────────────────────────────────
+    allowed_root_dir: str = Field(
+        default="workspace",
+        description="Root directory for sandboxed file operations (relative to project root).",
+    )
+
+    # ── LLM provider ───────────────────────────────────────────
+    llm_provider: str = Field(
+        default="local",
+        description="LLM backend: 'local' (stub), 'ollama', or 'openai'.",
+    )
+    ollama_base_url: str = Field(
+        default="http://localhost:11434",
+        description="Base URL for the Ollama API server.",
+    )
+    ollama_model: str = Field(
+        default="llama3.1",
+        description="Ollama model name (must be pulled locally).",
+    )
+
+    # ── Conversation memory ────────────────────────────────────
+    context_window_size: int = Field(
+        default=6,
+        ge=1,
+        le=50,
+        description="Number of recent conversation turns injected as context.",
+    )
+
 
 def get_settings() -> AgentSettings:
     """Factory for the singleton settings instance."""

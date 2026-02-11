@@ -56,6 +56,13 @@ class Reflector:
                 depth,
                 self._max_depth,
             )
+            return ReflectionRecord(
+                cycle_id=cycle_id,
+                trigger=trigger,
+                trace_summary="Reflection depth limit reached.",
+                outcome=ReflectionOutcome.PARTIAL,
+                confidence_delta=0.0,
+            )
 
         outcome = self._determine_outcome(trace)
         corrections = self._identify_corrections(trace)
